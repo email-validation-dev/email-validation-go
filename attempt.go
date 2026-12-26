@@ -10,7 +10,8 @@ import (
 
 // One attempt of a call, with its timeout:
 //
-//   - JSON calls: the timeout is a deadline on the whole attempt (connect, send, the full response body).
+//   - JSON calls: the timeout is a deadline on the whole attempt (connect, send, the full response body). A call with
+//     a request body (a list upload) gets the drain allowance on top: timeout + min(size, 4 MiB) ÷ 128 KiB/s.
 //   - Transfers (a file upload, a results download): the timeout is an idle timeout. The attempt fails when no byte
 //     moved for that long: while connecting and uploading, while waiting for the answer, and during each read of the
 //     body. There is no total cap, and no timer runs between two reads of a stream (the caller may be busy).
@@ -37,13 +38,19 @@ type attempt struct {
 	ctx    context.Context // the attempt's context, passed to the transport
 	cancel context.CancelFunc
 	dog    *watchdog // transfers only
+	// keyFree is the client's keyFreeCause: an error's Err is only a description of the failure, never the failure
+	keyFree func(error) error
+	// failed is the *Error this attempt made (a body read's), passed on as is; any other *Error (one a custom
+	// Transport returned) is described like every other failure
+	failed *Error
 }
 
-// newAttempt starts an attempt. For a transfer, the first bound is timeout + uploadAllowance (a transport that cannot
-// report upload progress), and each upload progress extends it to timeout + drain from now.
+// newAttempt starts an attempt. A JSON call is bounded by timeout + drain (drain is 0 without a request body). For a
+// transfer, the first bound is timeout + uploadAllowance (a transport that cannot report upload progress), and each
+// upload progress extends it to timeout + drain from now.
 func newAttempt(parent context.Context, long bool, timeout, uploadAllowance, drain time.Duration) *attempt {
 	if !long {
-		ctx, cancel := context.WithTimeout(parent, timeout)
+		ctx, cancel := context.WithTimeout(parent, timeout+drain)
 		return &attempt{parent: parent, ctx: ctx, cancel: cancel}
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -140,17 +147,25 @@ const transportGrace = 100 * time.Millisecond
 
 // failure maps a failed attempt (no answer, or a broken body) to the error family.
 func (a *attempt) failure(cause error) *Error {
-	var apiErr *Error
-	if errors.As(cause, &apiErr) {
-		return apiErr
+	if own, ok := cause.(*Error); ok && own != nil && own == a.failed {
+		return own
 	}
+	a.failed = a.mapFailure(cause)
+	return a.failed
+}
+
+func (a *attempt) mapFailure(cause error) *Error {
 	if err := a.parent.Err(); err != nil {
 		return abortedError(err)
 	}
 	if cause == nil {
 		cause = a.ctx.Err()
 	}
-	if a.timedOut() || isTimeout(cause) {
+	timedOut := a.timedOut() || isTimeout(cause)
+	if a.keyFree != nil {
+		cause = a.keyFree(cause)
+	}
+	if timedOut {
 		return &Error{Kind: KindConnection, Code: CodeTimeout, Message: msgTimedOut, Err: cause}
 	}
 	return &Error{Kind: KindConnection, Code: CodeConnectionError, Message: msgUnreachable, Err: cause}

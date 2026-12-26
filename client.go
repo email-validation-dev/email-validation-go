@@ -4,22 +4,66 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/url"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
+	"unicode/utf8"
 )
 
+// baseURLPattern admits https, or plain http to a loopback host only.
+var baseURLPattern = regexp.MustCompile(`\A(?:https://|http://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:/|\z))`)
+
+// namesHost reports whether a base URL names a host: the authority (after "://", up to the first "/",
+// "\", "?" or "#") without its user info and port, or the inside of its "[...]", percent-decoded, must hold a byte
+// other than '.' and ':', and no space or control character.
+func namesHost(raw string) bool {
+	rest := raw[strings.Index(raw, "://")+3:]
+	if end := strings.IndexAny(rest, "/\\?#"); end >= 0 {
+		rest = rest[:end]
+	}
+	host := rest[strings.LastIndex(rest, "@")+1:]
+	if strings.HasPrefix(host, "[") {
+		end := strings.Index(host, "]")
+		if end < 0 {
+			return false
+		}
+		host = host[1:end]
+	} else if colon := strings.Index(host, ":"); colon >= 0 {
+		host = host[:colon]
+	}
+	named := false
+	for i := 0; i < len(host); i++ {
+		b := host[i]
+		if b == '%' {
+			if i+2 >= len(host) {
+				return false
+			}
+			n, err := strconv.ParseUint(host[i+1:i+3], 16, 8)
+			if err != nil {
+				return false
+			}
+			b, i = byte(n), i+2
+		}
+		if b <= 0x20 || b == 0x7f {
+			return false
+		}
+		named = named || (b != '.' && b != ':')
+	}
+	return named
+}
+
 // Client calls the email-validation.org REST API. Create it once with New and share it: it is safe for concurrent
-// use. Every method takes a context.Context first; cancelling it stops the call (and any retry or poll wait) at once
-// with a ConnectionError whose Code is CodeAborted (errors.Is(err, context.Canceled) also holds).
+// use. Every method that calls the API takes a context.Context first; cancelling it stops the call (and any retry or
+// poll wait) at once with a ConnectionError whose Code is CodeAborted (errors.Is(err, context.Canceled) also holds).
 type Client struct {
 	// Bulk runs bulk jobs.
 	Bulk *BulkService
@@ -50,12 +94,13 @@ type settings struct {
 	now          func() time.Time
 }
 
-// WithBaseURL sets the API base URL (default DefaultBaseURL). It must start with http:// or https://; trailing
-// slashes are removed.
+// WithBaseURL sets the API base URL (default DefaultBaseURL). It must start with https://, or with http:// only to
+// localhost, 127.0.0.1 or [::1] (local testing); trailing slashes are removed.
 func WithBaseURL(baseURL string) Option { return func(s *settings) { s.baseURL = baseURL } }
 
 // WithTimeout sets the timeout of each attempt (default 30 s; must be > 0). For JSON calls it bounds the whole
-// attempt: connect, send and the full response. For transfers (Bulk.Create with a File, Bulk.Results,
+// attempt: connect, send and the full response (Bulk.Create with Emails gets min(size, 4 MiB) ÷ 128 KiB/s more,
+// for its list to leave the machine). For transfers (Bulk.Create with a File, Bulk.Results,
 // Bulk.ResultsStream and Bulk.Download) it is an idle timeout: the attempt fails only when no byte was sent or
 // received for that long, so a slow but progressing 100 MB upload or download is never cut. A check may take up to
 // 15 s on our side: keep it a few seconds above the Validate TimeoutSeconds. WithRequestTimeout changes it for one
@@ -97,8 +142,8 @@ func WithHTTPClient(c *http.Client) Option { return func(s *settings) { s.httpCl
 func WithTransport(t Transport) Option { return func(s *settings) { s.transport = t } }
 
 // New creates a client. apiKey is your secret API key (ev_live_…): keep it on the server. It returns an error
-// wrapping ErrInvalidArgument for an empty key, a key with whitespace, a base URL that is not http(s) or a
-// timeout that is not positive.
+// wrapping ErrInvalidArgument for an empty key, a key with anything but visible ASCII characters, a base URL that is
+// not http(s) or a timeout that is not positive.
 func New(apiKey string, opts ...Option) (*Client, error) {
 	s := settings{
 		baseURL:      DefaultBaseURL,
@@ -112,11 +157,13 @@ func New(apiKey string, opts ...Option) (*Client, error) {
 		}
 	}
 	if !validKey(apiKey) {
-		return nil, argError("an API key is required (no whitespace)")
+		return nil, argError("an API key is required (visible ASCII characters, no whitespace)")
 	}
 	base := strings.TrimRight(s.baseURL, "/")
-	if !strings.HasPrefix(base, "https://") && !strings.HasPrefix(base, "http://") {
-		return nil, argError("the base URL must start with http:// or https://")
+	// plain http only to this machine: anywhere else the key would cross the network in clear; and the URL must name
+	// a host (https:///v1 would otherwise give every call the host v1)
+	if !baseURLPattern.MatchString(base) || !namesHost(s.baseURL) {
+		return nil, argError("the base URL must be an https URL (plain http only to localhost)")
 	}
 	if s.timeout <= 0 {
 		return nil, argError("the timeout must be positive")
@@ -133,7 +180,13 @@ func New(apiKey string, opts ...Option) (*Client, error) {
 		now:          s.now,
 	}
 	if c.transport == nil {
-		t := NewHTTPTransport(s.httpClient)
+		hc := s.httpClient
+		if hc == nil {
+			// the SDK's own connections: never the process-wide http.DefaultTransport, which other code shares (Close
+			// would drop its idle connections) and may have replaced (a retrying wrapper could send a Validate twice)
+			hc = &http.Client{Transport: ownRoundTripper()}
+		}
+		t := NewHTTPTransport(hc)
 		c.transport = t
 		if s.httpClient == nil {
 			c.ownsHTTP = t
@@ -149,20 +202,18 @@ func New(apiKey string, opts ...Option) (*Client, error) {
 	return c, nil
 }
 
+// validKey reports whether k is visible ASCII, as every key is.
 func validKey(k string) bool {
-	if k == "" {
-		return false
-	}
-	for _, r := range k {
-		if unicode.IsSpace(r) || r == 0xFEFF {
+	for i := 0; i < len(k); i++ {
+		if k[i] < '!' || k[i] > '~' {
 			return false
 		}
 	}
-	return true
+	return k != ""
 }
 
-// Close releases idle connections of the HTTP client the SDK created. It never closes a client or transport you
-// supplied. The Client must not be used afterwards.
+// Close releases idle connections of the HTTP client the SDK created: its own connections, never those of
+// http.DefaultTransport. It never closes a client or transport you supplied. The Client must not be used afterwards.
 func (c *Client) Close() error {
 	if c.ownsHTTP != nil {
 		c.ownsHTTP.closeIdleConnections()
@@ -188,7 +239,7 @@ func Bool(b bool) *bool { return &b }
 type ValidateOptions struct {
 	// IPAddress is the IP address the person used when they gave you the address.
 	IPAddress string
-	// TimeoutSeconds is how long the service may spend on the check: 5–15 seconds (0 = server default, 15).
+	// TimeoutSeconds is how long the service may spend on the check: 5–15 seconds (0 = server default, 10).
 	// Keep the client timeout (WithTimeout) a few seconds above it.
 	TimeoutSeconds int
 	// Fresh set to true checks the address again even when it was checked in the last 12 months (by default such
@@ -279,6 +330,8 @@ type call struct {
 	contentType string
 	accept      string
 	rangeHeader string
+	// idempotencyKey is set by Bulk.Create only: the service makes one job per key, so the call may be sent again.
+	idempotencyKey string
 	// long marks a transfer (a file upload or a results download): its timeout is an idle timeout.
 	long bool
 	// passStatus is a non-2xx status that send returns as an answer instead of an error (Download reads the
@@ -290,8 +343,10 @@ type call struct {
 type answer struct {
 	status int
 	header http.Header
-	body   []byte
-	stream io.ReadCloser
+	// requestID is the X-Request-Id header, "" when it quotes the key (headerRequestID)
+	requestID string
+	body      []byte
+	stream    io.ReadCloser
 }
 
 func setQuery(q url.Values, key, value string) {
@@ -321,8 +376,9 @@ func (c *Client) doJSON(ctx context.Context, cl *call, out any) error {
 			Status:    ans.status,
 			Code:      CodeUnexpectedResponse,
 			Message:   msgNotJSON,
-			RequestID: ans.header.Get("X-Request-Id"),
-			Err:       err,
+			RequestID: ans.requestID,
+			// the decoder's error can quote a name from the body (UnmarshalTypeError.Field)
+			Err: c.keyFreeCause(err),
 		}
 	}
 	return nil
@@ -347,6 +403,9 @@ func (c *Client) buildRequest(cl *call, timeout time.Duration) *Request {
 	if cl.rangeHeader != "" {
 		h.Set("Range", cl.rangeHeader)
 	}
+	if cl.idempotencyKey != "" {
+		h.Set(idempotencyKeyHeader, cl.idempotencyKey)
+	}
 	return &Request{Method: cl.method, URL: u, Header: h, Body: cl.body, Timeout: timeout}
 }
 
@@ -359,12 +418,14 @@ func (c *Client) send(ctx context.Context, cl *call, stream bool) (*answer, erro
 	}
 	req := c.buildRequest(cl, timeout)
 	long := cl.long || stream
-	// The built-in transport reports upload progress, and each progress allows the send buffer to drain; another
-	// transport gets size ÷ 128 KiB/s on top of the idle timeout.
+	// Any request body may sit in the send buffer while the server already reads it, so it gets the drain allowance
+	// (a JSON call with a large body, such as a list upload, too). For a transfer, the built-in transport reports
+	// upload progress, and each progress allows the send buffer to drain; another transport gets size ÷ 128 KiB/s on
+	// top of the idle timeout.
 	var allowance, drain time.Duration
-	if long && len(cl.body) > 0 {
+	if len(cl.body) > 0 {
 		drain = drainAllowance(len(cl.body))
-		if _, ours := c.transport.(*HTTPTransport); !ours {
+		if _, ours := c.transport.(*HTTPTransport); long && !ours {
 			allowance = time.Duration(float64(len(cl.body)) / uploadRate * float64(time.Second))
 		}
 	}
@@ -373,6 +434,7 @@ func (c *Client) send(ctx context.Context, cl *call, stream bool) (*answer, erro
 			return nil, abortedError(err)
 		}
 		at := newAttempt(ctx, long, timeout, allowance, drain)
+		at.keyFree = c.keyFreeCause
 		attemptReq := *req
 		attemptReq.Header = req.Header.Clone()
 		attemptReq.progress = at.progress
@@ -387,8 +449,13 @@ func (c *Client) send(ctx context.Context, cl *call, stream bool) (*answer, erro
 		if err == nil {
 			at.headersArrived()
 			ok := res.StatusCode >= 200 && res.StatusCode < 300
+			if ok && cl.accept == csvType && mediaType(res.Header) != csvType {
+				_ = at.body(res.Body).Close() // unread
+				at.close()
+				return nil, c.notCSV(res)
+			}
 			if stream && (ok || (cl.passStatus != 0 && res.StatusCode == cl.passStatus)) {
-				return &answer{status: res.StatusCode, header: res.Header, stream: at.body(res.Body)}, nil
+				return &answer{status: res.StatusCode, header: res.Header, requestID: c.headerRequestID(res.Header), stream: at.body(res.Body)}, nil
 			}
 			b := at.body(res.Body)
 			body, err = io.ReadAll(b)
@@ -400,7 +467,7 @@ func (c *Client) send(ctx context.Context, cl *call, stream bool) (*answer, erro
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, abortedError(ctxErr)
 			}
-			if cl.method == http.MethodGet && attempt < c.maxRetries {
+			if (cl.method == http.MethodGet || cl.idempotencyKey != "") && attempt < c.maxRetries {
 				if err := c.pause(ctx, backoff(attempt)); err != nil {
 					return nil, err
 				}
@@ -410,10 +477,16 @@ func (c *Client) send(ctx context.Context, cl *call, stream bool) (*answer, erro
 		}
 
 		if res.StatusCode >= 200 && res.StatusCode < 300 {
-			return &answer{status: res.StatusCode, header: res.Header, body: body}, nil
+			return &answer{status: res.StatusCode, header: res.Header, requestID: c.headerRequestID(res.Header), body: body}, nil
 		}
 		apiErr := c.errorFromResponse(res.StatusCode, res.Header, body)
-		if (res.StatusCode == 429 || res.StatusCode == 503) && apiErr.Code != CodeKeyDailyCap && attempt < c.maxRetries {
+		// a 409 with Retry-After: the first upload with this Idempotency-Key is still being stored
+		arriving := cl.idempotencyKey != "" && res.StatusCode == 409 && apiErr.RetryAfter != nil
+		// a 429 or 503 of a proxy or gateway does not say whether the API got the request: like no answer
+		ours := apiErr.Code != CodeUnexpectedResponse && strings.HasPrefix(apiErr.RequestID, "req_")
+		repeatable := ours || cl.method == http.MethodGet || cl.idempotencyKey != ""
+		unavailable := (res.StatusCode == 429 || res.StatusCode == 503) && apiErr.Code != CodeKeyDailyCap && repeatable
+		if (arriving || unavailable) && attempt < c.maxRetries {
 			wait := backoff(attempt)
 			accept := wait <= c.maxRetryWait
 			if apiErr.RetryAfter != nil {
@@ -429,6 +502,33 @@ func (c *Client) send(ctx context.Context, cl *call, stream bool) (*answer, erro
 			}
 		}
 		return nil, apiErr
+	}
+}
+
+// csvType is the media type of a results file, and the Accept header that asks for one.
+const csvType = "text/csv"
+
+// mediaType is the Content-Type in lower case without its parameters ("" when there is none).
+func mediaType(h http.Header) string {
+	t, _, _ := strings.Cut(h.Get("Content-Type"), ";")
+	return strings.ToLower(strings.TrimSpace(t))
+}
+
+// notCSV is the error for a 2xx that is not CSV: a proxy's web page must never be taken for the results file.
+func (c *Client) notCSV(res *Response) *Error {
+	said := "another type" // any other header text is a stranger's and is not quoted
+	switch t := mediaType(res.Header); t {
+	case "":
+		said = "no content type"
+	case "text/html", "text/plain", "application/json":
+		said = t
+	}
+	return &Error{
+		Kind:      KindEmailValidation,
+		Status:    res.StatusCode,
+		Code:      CodeUnexpectedResponse,
+		Message:   fmt.Sprintf("The API answered with something other than CSV (HTTP %d, %s).", res.StatusCode, said),
+		RequestID: c.headerRequestID(res.Header),
 	}
 }
 
@@ -471,11 +571,145 @@ func backoff(attempt int) time.Duration {
 	return time.Duration(secs * float64(time.Second))
 }
 
+// sharesKey is true when text holds 12 or more characters of the API key in a row (a broken or hostile proxy in front
+// of the API that quotes the Authorization header back): such a text never goes into an error.
+func (c *Client) sharesKey(text string) bool {
+	const run = 12
+	if len(c.apiKey) < run {
+		return strings.Contains(text, c.apiKey)
+	}
+	for i := 0; i+run <= len(c.apiKey); i++ {
+		if strings.Contains(text, c.apiKey[i:i+run]) {
+			return true
+		}
+	}
+	return false
+}
+
+// errCauseQuotedKey stands in for an error's cause whose text holds a run of the API key (a status line, socket
+// message or JSON name a broken or hostile proxy quoted the Authorization header into), so errors.Unwrap, %v and %+v
+// never show the key.
+var errCauseQuotedKey = errors.New("emailvalidation: the cause quoted the API key")
+
+// How many errors of a failure's chain a kept cause names, and how many bytes of each one's text.
+const (
+	causeDepth = 6
+	causePart  = 300
+)
+
+// keyFreeCause is the cause an *Error keeps, for debugging: never cause itself, whose values a custom Transport fills
+// (its error, or the library error it wraps, can hold the request it sent, Authorization header included, in fields
+// an error tracker or a %+v of the chain prints). A *TransportError stays one (Timeout kept) around a description of
+// its Err; any other error becomes that description alone. errors.Unwrap never reaches the original.
+func (c *Client) keyFreeCause(cause error) error {
+	if cause == nil {
+		return nil
+	}
+	if te, ok := cause.(*TransportError); ok && te != nil {
+		return &TransportError{Timeout: te.Timeout, Err: c.describedCause(te.Err)}
+	}
+	return c.describedCause(cause)
+}
+
+// describedCause is a new error naming each error of err's chain by its type and text (joined errors included, at
+// most causeDepth of them), or a stand-in matching errCauseQuotedKey when that description, or the text kept of it,
+// holds a run of the API key. errors.Is still matches context.Canceled and context.DeadlineExceeded when err did.
+func (c *Client) describedCause(err error) error {
+	if err == nil {
+		return nil
+	}
+	var parts []string
+	visited := 0
+	var walk func(e error)
+	walk = func(e error) {
+		for e != nil && visited < causeDepth {
+			visited++
+			// Invalid UTF-8 is replaced, never deleted: deleting could join the two halves of a run of the key.
+			part := strings.ToValidUTF8(fmt.Sprintf("%T: %s", e, e.Error()), "\uFFFD")
+			if len(parts) == 0 || parts[len(parts)-1] != part {
+				parts = append(parts, part)
+			}
+			switch u := e.(type) {
+			case interface{ Unwrap() []error }:
+				for _, inner := range u.Unwrap() {
+					walk(inner)
+				}
+				return
+			case interface{ Unwrap() error }:
+				e = u.Unwrap()
+			default:
+				return
+			}
+		}
+	}
+	walk(err)
+	kept := &keptCause{
+		canceled: errors.Is(err, context.Canceled),
+		deadline: errors.Is(err, context.DeadlineExceeded),
+	}
+	if c.sharesKey(strings.Join(parts, "\n")) {
+		return kept.quotedKey()
+	}
+	for i, p := range parts {
+		if len(p) > causePart {
+			// p is valid UTF-8, so only a rune split at the cut can be invalid: drop that partial rune at the end, so
+			// the kept text stays a prefix of the text checked above.
+			cut := p[:causePart]
+			for cut != "" && !utf8.ValidString(cut) {
+				cut = cut[:len(cut)-1]
+			}
+			parts[i] = cut + "..."
+		}
+	}
+	text := parts[0]
+	if len(parts) > 1 {
+		text += " (" + strings.Join(parts[1:], "; ") + ")"
+	}
+	// The text kept is checked as well, as it stands.
+	if c.sharesKey(text) {
+		return kept.quotedKey()
+	}
+	kept.text = text
+	return kept
+}
+
+// keptCause is the description describedCause keeps in place of an error: text only, and nothing to unwrap.
+type keptCause struct {
+	text     string
+	canceled bool
+	deadline bool
+	quoted   bool
+}
+
+func (k *keptCause) Error() string { return k.text }
+
+// quotedKey turns k into the stand-in for a description that quoted the key: errCauseQuotedKey's text, the context
+// flags kept.
+func (k *keptCause) quotedKey() *keptCause {
+	k.text, k.quoted = errCauseQuotedKey.Error(), true
+	return k
+}
+
+// Is matches the context errors the described error matched, so errors.Is(err, context.DeadlineExceeded) still holds,
+// and errCauseQuotedKey when the description quoted the key.
+func (k *keptCause) Is(target error) bool {
+	return (k.canceled && target == context.Canceled) || (k.deadline && target == context.DeadlineExceeded) ||
+		(k.quoted && target == errCauseQuotedKey)
+}
+
+// headerRequestID is the X-Request-Id header, or "" when it quotes the key.
+func (c *Client) headerRequestID(header http.Header) string {
+	if id := header.Get("X-Request-Id"); !c.sharesKey(id) {
+		return id
+	}
+	return ""
+}
+
 func (c *Client) errorFromResponse(status int, header http.Header, body []byte) *Error {
 	e := &Error{
 		Kind:       kindForStatus(status),
 		Status:     status,
-		RequestID:  header.Get("X-Request-Id"),
+		RequestID:  c.headerRequestID(header),
 		RetryAfter: parseRetryAfter(header.Get("Retry-After"), c.now()),
 	}
 	var envelope struct {
@@ -489,10 +723,10 @@ func (c *Client) errorFromResponse(status int, header http.Header, body []byte) 
 		if code, ok := envelope.Error.Code.(string); ok && isAPIErrorCode(code) {
 			e.Code = ErrorCode(code)
 			e.Message = code
-			if msg, ok := envelope.Error.Message.(string); ok {
+			if msg, ok := envelope.Error.Message.(string); ok && !c.sharesKey(msg) {
 				e.Message = msg
 			}
-			if rid, ok := envelope.Error.RequestID.(string); ok {
+			if rid, ok := envelope.Error.RequestID.(string); ok && !c.sharesKey(rid) {
 				e.RequestID = rid
 			}
 			return e

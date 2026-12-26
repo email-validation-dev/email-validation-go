@@ -93,7 +93,7 @@ func ExampleClient_Credits() {
 		fmt.Println(lot.Remaining, "expire at", lot.ExpiresAt)
 	}
 
-	usage, err := client.Usage(ctx, &emailvalidation.UsageParams{From: "2026-10-01", To: "2026-10-20", GroupBy: emailvalidation.GroupByKey})
+	usage, err := client.Usage(ctx, &emailvalidation.UsageParams{From: "2026-12-01", To: "2026-12-20", GroupBy: emailvalidation.GroupByKey})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -156,14 +156,35 @@ func ExampleBulkService_Create_file() {
 		ContentType: emailvalidation.ContentTypeCSV,
 		ColumnName:  "email",
 		HasHeader:   emailvalidation.Bool(true),
-		Start:       emailvalidation.Bool(false), // call Start before Wait
+		Start:       emailvalidation.Bool(false), // start it once it is ready, then Wait
 	})
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	// Start: false: the job is analyzed first, and a start before it is ready answers 409. Poll until it is ready.
+	deadline := time.Now().Add(10 * time.Minute)
+	for job.Status == emailvalidation.BulkJobStatusAnalyzing && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Second)
+		if job, err = client.Bulk.Get(context.Background(), job.ID); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if job.Status != emailvalidation.BulkJobStatusReady {
+		log.Fatalf("not ready: %s", job.Status) // still analyzing at the deadline, or failed
+	}
+
+	if job.UniqueEmails != nil {
+		fmt.Println(*job.UniqueEmails, "addresses to check") // review the job here before you start it
+	}
 	if _, err := client.Bulk.Start(context.Background(), job.ID); err != nil {
 		log.Fatal(err)
 	}
+	job, err = client.Bulk.Wait(context.Background(), job.ID, nil)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(job.Status)
 }
 
 func ExampleBulkService_ResultsStream() {
@@ -192,7 +213,8 @@ func ExampleBulkService_Download() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	// After a failure, the same call resumes where results.csv ends.
+	// The download goes into results.csv.<job id>.all-original-escaped.part and replaces results.csv when complete.
+	// After a failure results.csv is unchanged, and the same call resumes the partial file.
 	size, err := client.Bulk.Download(context.Background(), "job_3Fv8QpL2xM7nC1rT9kW4yB", "results.csv", nil)
 	if err != nil {
 		log.Fatal(err)
@@ -224,7 +246,7 @@ func ExampleHeadersFromMap() {
 func ExampleVerifyWebhook() {
 	secret := os.Getenv("EV_WEBHOOK_SECRET") // whsec_…
 	http.HandleFunc("/webhooks/email-validation", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body) // the raw body, before any JSON parsing
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20)) // the raw body, at most 1 MB, before any JSON parsing
 		if err != nil {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return

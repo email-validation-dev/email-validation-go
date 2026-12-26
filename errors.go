@@ -11,7 +11,7 @@ type ErrorKind string
 
 // Error kinds. Use errors.Is with the matching sentinel (ErrRateLimited, …) or compare (*Error).Kind.
 const (
-	// KindEmailValidation is used directly only for a 2xx answer whose body is not JSON (unexpected_response).
+	// KindEmailValidation is used directly only for a 2xx answer that is not JSON, or not CSV for results (unexpected_response).
 	KindEmailValidation ErrorKind = "EmailValidationError"
 	// KindInvalidRequest: 400, 411, 413, any other 4xx without its own kind, a call refused before sending
 	// (status 0), or a range download answered without 206.
@@ -52,7 +52,8 @@ type Error struct {
 	RequestID string
 	// RetryAfter is the whole seconds from the Retry-After header, or nil.
 	RetryAfter *int
-	// Err is the underlying cause, if any (for example context.Canceled). It never contains the API key.
+	// Err is the underlying cause, if any (for example context.Canceled). It never contains the API key. A transport
+	// failure's is a description of it (type and text), never the transport's own error, which can hold the request.
 	Err error
 }
 
@@ -103,7 +104,7 @@ var (
 	ErrServiceUnavailable  error = &kindError{KindServiceUnavailable, "emailvalidation: service unavailable"}
 	ErrServer              error = &kindError{KindServer, "emailvalidation: server error"}
 	ErrConnection          error = &kindError{KindConnection, "emailvalidation: connection error"}
-	// ErrUnexpectedResponse matches the KindEmailValidation error of a 2xx answer that is not JSON.
+	// ErrUnexpectedResponse matches the KindEmailValidation error of a 2xx answer that is not JSON (or not CSV for results).
 	ErrUnexpectedResponse error = &kindError{KindEmailValidation, "emailvalidation: unexpected response"}
 )
 
@@ -135,9 +136,11 @@ const (
 	msgTimedOut     = "The request timed out."
 	msgAborted      = "The request was aborted."
 	msgBadJobID     = "Not a bulk job id (expected job_ followed by 22 letters and digits)."
-	msgRangeRefused = "This download cannot be fetched in parts: use Filter \"all\" (or one status with " +
-		"EscapeFormulas false) and Columns \"original\" with a Range."
-	msgFileFailed = "The results file could not be opened or written."
+	msgRangeRefused = "This download cannot be fetched in parts: use Filter \"all\" (or valid, invalid or " +
+		"unknown alone with EscapeFormulas false) and Columns \"original\" with a Range."
+	msgFileFailed   = "The results file could not be opened or written."
+	msgFileUnread   = "The list could not be read from File."
+	msgPartMismatch = "The partial download does not match the result file."
 )
 
 func kindForStatus(status int) ErrorKind {

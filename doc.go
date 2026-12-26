@@ -22,15 +22,16 @@
 //
 // # Retries
 //
-// 429 and 503 answers are never charged, so they are retried for every method, honouring Retry-After, up to
+// Our 429 and 503 answers are never charged, so they are retried for every method, honouring Retry-After, up to
 // WithMaxRetries times (default 2) as long as the wait is at most WithMaxRetryWait (default 10 s). key_daily_cap
 // is not retried (it resets the next day). A request that got no answer (network failure or timeout) is retried
-// only for GET: a Validate that reached the service may already have been charged. Nothing else is retried.
+// only for GET and Bulk.Create, whose Idempotency-Key makes a second upload the first job: a Validate that reached the
+// service may already have been charged. Nothing else is retried.
 //
 // # Cancellation
 //
-// Every method takes a context.Context. Cancelling it (or its deadline passing) stops the call and any retry or poll
-// wait at once with a ConnectionError of Code CodeAborted; errors.Is(err, context.Canceled) (or
+// Every method that calls the API takes a context.Context. Cancelling it (or its deadline passing) stops the call and
+// any retry or poll wait at once with a ConnectionError of Code CodeAborted; errors.Is(err, context.Canceled) (or
 // context.DeadlineExceeded) also holds. A cancelled call is never retried.
 //
 // # Timeouts

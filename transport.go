@@ -24,18 +24,22 @@ type Transport interface {
 	Do(ctx context.Context, req *Request) (*Response, error)
 }
 
+const idempotencyKeyHeader = "Idempotency-Key"
+
 // Request is one HTTP attempt. Its string forms hide the headers and the body: they carry the API key and the
 // checked address.
 type Request struct {
 	Method string
 	// URL is absolute: base URL, path and encoded query.
 	URL string
-	// Header holds Authorization, Accept, User-Agent and, with a body, Content-Type (and Range for parts).
+	// Header holds Authorization, Accept, User-Agent and, with a body, Content-Type (and Range for
+	// parts, Idempotency-Key for Bulk.Create).
 	Header http.Header `json:"-"`
 	// Body is nil when the request has none. It is the same bytes on every retry.
 	Body []byte `json:"-"`
 	// Timeout is the attempt's timeout (the client's, or the call's WithRequestTimeout): a deadline on the whole
-	// attempt for JSON calls, an idle timeout for transfers. The client already applies it through ctx.
+	// attempt for JSON calls (a request body adds its drain allowance), an idle timeout for transfers. The client
+	// already applies it through ctx.
 	Timeout time.Duration
 
 	// progress is called as the built-in transport hands upload bytes to the connection (the idle timeout of a
@@ -86,8 +90,10 @@ type HTTPTransport struct {
 	client *http.Client
 }
 
-// NewHTTPTransport wraps an *http.Client. A nil client uses a new one with the default transport. The client is
-// copied so that its redirect policy can be set to "never follow" without changing yours; it is never closed.
+// NewHTTPTransport wraps an *http.Client. A nil client uses a new one with the default transport
+// (http.DefaultTransport; a Client built without WithHTTPClient and WithTransport has its own connections instead).
+// The client is copied so that its redirect policy can be set to "never follow" without changing yours; it is never
+// closed.
 func NewHTTPTransport(client *http.Client) *HTTPTransport {
 	var c http.Client
 	if client != nil {
@@ -118,6 +124,12 @@ func (t *HTTPTransport) Do(ctx context.Context, req *Request) (*Response, error)
 		}
 	}
 	hr.Header = req.Header.Clone()
+	if key, ok := hr.Header[idempotencyKeyHeader]; ok {
+		// net/http resends a request whose header map has the canonical name by itself, past WithMaxRetries. It looks for
+		// that exact spelling, and header names are case-insensitive on the wire.
+		delete(hr.Header, idempotencyKeyHeader)
+		hr.Header["idempotency-key"] = key
+	}
 	res, err := t.client.Do(hr)
 	if err != nil {
 		return nil, &TransportError{Timeout: isTimeout(err), Err: err}
@@ -137,6 +149,25 @@ func (p *progressReader) Read(b []byte) (int, error) {
 		p.progress()
 	}
 	return n, err
+}
+
+// ownRoundTripper is the http.Transport of a Client built without WithHTTPClient and WithTransport: a copy of
+// http.DefaultTransport's settings (proxy from the environment, timeouts, TLS) with its own connections. When the
+// program has replaced http.DefaultTransport with something that is not an *http.Transport, that wrapper is not
+// used: the SDK takes net/http's documented defaults instead (pass WithHTTPClient to route the SDK through it).
+func ownRoundTripper() *http.Transport {
+	if def, ok := http.DefaultTransport.(*http.Transport); ok {
+		return def.Clone()
+	}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
 }
 
 // closeIdleConnections releases idle connections of the wrapped client.

@@ -3,7 +3,7 @@ package emailvalidation
 import "time"
 
 // Version is the SDK version. It is sent in the User-Agent header.
-const Version = "1.1.0"
+const Version = "1.2.0"
 
 // DefaultBaseURL is the API's base URL.
 const DefaultBaseURL = "https://api.email-validation.org"
