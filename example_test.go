@@ -156,7 +156,7 @@ func ExampleBulkService_Create_file() {
 		ContentType: emailvalidation.ContentTypeCSV,
 		ColumnName:  "email",
 		HasHeader:   emailvalidation.Bool(true),
-		Start:       emailvalidation.Bool(false), // start it once it is ready, then Wait
+		Start:       emailvalidation.Bool(false), // it waits in ready until Start (its own example)
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -175,12 +175,22 @@ func ExampleBulkService_Create_file() {
 	}
 
 	if job.UniqueEmails != nil {
-		fmt.Println(*job.UniqueEmails, "addresses to check") // review the job here before you start it
+		fmt.Println(job.ID+":", *job.UniqueEmails, "addresses to check")
 	}
-	if _, err := client.Bulk.Start(context.Background(), job.ID); err != nil {
+}
+
+// Start spends credits, so it is a step of its own, after a look at the number the job counted.
+func ExampleBulkService_Start() {
+	client, err := emailvalidation.New(os.Getenv("EV_API_KEY"))
+	if err != nil {
 		log.Fatal(err)
 	}
-	job, err = client.Bulk.Wait(context.Background(), job.ID, nil)
+	ctx := context.Background()
+	id := "job_3Fv8QpL2xM7nC1rT9kW4yB" // the id printed above
+	if _, err := client.Bulk.Start(ctx, id); err != nil {
+		log.Fatal(err)
+	}
+	job, err := client.Bulk.Wait(ctx, id, nil)
 	if err != nil {
 		log.Fatal(err)
 	}

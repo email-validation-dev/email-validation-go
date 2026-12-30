@@ -4,6 +4,18 @@ All notable changes to the Go SDK. The format follows [Keep a Changelog](https:/
 SDK uses [Semantic Versioning](https://semver.org/): a new vocabulary value, option or operation is a minor release;
 a removed or renamed public symbol is a major one. The SDK targets API v1 (`/v1/…`).
 
+## [1.3.0] - 2026-12-30
+
+### Added
+
+- The reason `unspecified` (`ReasonUnspecified`): an `invalid` address whose exact cause is not known. Its action is
+  `remove`, as for every other `invalid`.
+
+### Changed
+
+- The bulk example of the README and of the package page creates the job and starts it in two steps, so you see the number
+  of addresses before anything is charged.
+
 ## [1.2.0] - 2026-12-26
 
 ### Added

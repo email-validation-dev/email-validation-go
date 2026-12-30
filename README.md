@@ -171,7 +171,7 @@ fmt.Println(credits.Balance, len(usage.Keys), status.Status)
 
 ## Bulk jobs
 
-Each block below creates exactly one job and follows that job's id: copy one of them, not both (every `Create` is a
+Each example below creates exactly one job and follows that job's id: copy one of them, not both (every `Create` is a
 new job, and a job that starts uses credits).
 
 ```go
@@ -202,6 +202,7 @@ if job.Status != emailvalidation.BulkJobStatusCompleted {
 }
 
 // the whole CSV in memory
+// by status: a known spam trap is valid too, so mail only the rows whose ev_action is "send"
 csv, err := client.Bulk.Results(ctx, job.ID, &emailvalidation.ResultsOptions{
 	RowFilter: emailvalidation.FilterStatuses(emailvalidation.StatusValid, emailvalidation.StatusCatchAll),
 })
@@ -242,7 +243,7 @@ if err != nil {
 defer f.Close()
 job, err := client.Bulk.Create(ctx, &emailvalidation.BulkCreateParams{
 	File: f, ColumnName: "email", HasHeader: emailvalidation.Bool(true),
-	Start: emailvalidation.Bool(false), // start it yourself below
+	Start: emailvalidation.Bool(false), // you start it yourself, in the next example
 })
 if err != nil {
 	log.Fatal(err)
@@ -261,20 +262,24 @@ if job.Status != emailvalidation.BulkJobStatusReady {
 }
 
 if job.UniqueEmails != nil {
-	fmt.Println(*job.UniqueEmails, "addresses to check") // review the job here before you start it
+	fmt.Println(job.ID+":", *job.UniqueEmails, "addresses to check")
 }
-if _, err := client.Bulk.Start(ctx, job.ID); err != nil {
+```
+
+Stop here and look at the number: nothing has started, and nothing is charged yet. Starting a list of your own spends
+credits, at most one for each address counted. To start it, use the id printed above:
+
+```go
+id := "job_3Fv8QpL2xM7nC1rT9kW4yB" // the id printed above
+if _, err := client.Bulk.Start(ctx, id); err != nil {
 	log.Fatal(err)
 }
-job, err = client.Bulk.Wait(ctx, job.ID, nil)
+job, err := client.Bulk.Wait(ctx, id, nil)
 if err != nil {
 	log.Fatal(err)
 }
 fmt.Println(job.Status)
 ```
-
-This is your own list: `Bulk.Start` spends credits, at most one for each address counted, and nothing is charged
-before it. Stop before that line if you only want the count.
 
 - `Create` takes exactly one of `Emails` or `File`. A `File` is read into memory once and sent with its length (the
   API refuses chunked uploads; a retry re-sends the same bytes). Options: `ColumnIndex` (1-based) or `ColumnName`,

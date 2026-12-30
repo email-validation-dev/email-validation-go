@@ -3,7 +3,7 @@ package emailvalidation
 import "time"
 
 // Version is the SDK version. It is sent in the User-Agent header.
-const Version = "1.2.0"
+const Version = "1.3.0"
 
 // DefaultBaseURL is the API's base URL.
 const DefaultBaseURL = "https://api.email-validation.org"
@@ -86,6 +86,7 @@ const (
 	ReasonNoDNS         Reason = "no_dns"
 	ReasonMailboxFull   Reason = "mailbox_full"
 	ReasonUnroutable    Reason = "unroutable"
+	ReasonUnspecified   Reason = "unspecified"
 	// catch_all
 	ReasonCatchAll         Reason = "catch_all"
 	ReasonRoleCatchAll     Reason = "role_catch_all"
@@ -284,7 +285,7 @@ var (
 		},
 		StatusInvalid: {
 			ReasonNoMailbox, ReasonNoInboundMail, ReasonInvalidSyntax, ReasonLikelyTypo, ReasonNoDNS,
-			ReasonMailboxFull, ReasonUnroutable,
+			ReasonMailboxFull, ReasonUnroutable, ReasonUnspecified,
 		},
 		StatusCatchAll: {ReasonCatchAll, ReasonRoleCatchAll, ReasonForwardingDomain},
 		StatusUnknown: {
@@ -327,6 +328,7 @@ var (
 		ReasonNoDNS:             {StatusInvalid, ActionRemove},
 		ReasonMailboxFull:       {StatusInvalid, ActionRemove},
 		ReasonUnroutable:        {StatusInvalid, ActionRemove},
+		ReasonUnspecified:       {StatusInvalid, ActionRemove},
 		ReasonCatchAll:          {StatusCatchAll, ActionSendWithCaution},
 		ReasonRoleCatchAll:      {StatusCatchAll, ActionSendWithCaution},
 		ReasonForwardingDomain:  {StatusCatchAll, ActionSendWithCaution},
