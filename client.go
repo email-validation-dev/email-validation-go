@@ -370,7 +370,8 @@ func (c *Client) doJSON(ctx context.Context, cl *call, out any) error {
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(ans.body, out); err != nil {
+	// every JSON answer of the API is an object; Unmarshal takes a null and leaves out empty, without an error
+	if err := json.Unmarshal(ans.body, out); err != nil || !isObject(ans.body) {
 		return &Error{
 			Kind:      KindEmailValidation,
 			Status:    ans.status,
@@ -382,6 +383,11 @@ func (c *Client) doJSON(ctx context.Context, cl *call, out any) error {
 		}
 	}
 	return nil
+}
+
+// isObject reports whether a valid JSON text is an object.
+func isObject(body []byte) bool {
+	return bytes.HasPrefix(bytes.TrimLeft(body, " \t\r\n"), []byte("{"))
 }
 
 func (c *Client) buildRequest(cl *call, timeout time.Duration) *Request {

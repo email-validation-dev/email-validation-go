@@ -11,7 +11,7 @@ type ErrorKind string
 
 // Error kinds. Use errors.Is with the matching sentinel (ErrRateLimited, …) or compare (*Error).Kind.
 const (
-	// KindEmailValidation is used directly only for a 2xx answer that is not JSON, or not CSV for results (unexpected_response).
+	// KindEmailValidation is used directly only for a 2xx answer that is not a JSON object, or not CSV for results (unexpected_response).
 	KindEmailValidation ErrorKind = "EmailValidationError"
 	// KindInvalidRequest: 400, 411, 413, any other 4xx without its own kind, a call refused before sending
 	// (status 0), or a range download answered without 206.
@@ -104,7 +104,7 @@ var (
 	ErrServiceUnavailable  error = &kindError{KindServiceUnavailable, "emailvalidation: service unavailable"}
 	ErrServer              error = &kindError{KindServer, "emailvalidation: server error"}
 	ErrConnection          error = &kindError{KindConnection, "emailvalidation: connection error"}
-	// ErrUnexpectedResponse matches the KindEmailValidation error of a 2xx answer that is not JSON (or not CSV for results).
+	// ErrUnexpectedResponse matches the KindEmailValidation error of a 2xx answer that is not a JSON object (or not CSV for results).
 	ErrUnexpectedResponse error = &kindError{KindEmailValidation, "emailvalidation: unexpected response"}
 )
 

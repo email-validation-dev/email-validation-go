@@ -355,7 +355,7 @@ message.
 | `KindServiceUnavailable` (`ErrServiceUnavailable`) | 503 | `service_unavailable`, `upstream_capacity` |
 | `KindServer` (`ErrServer`) | 500, other 5xx, any other non-2xx (e.g. a redirect, which is never followed) | `internal_error` |
 | `KindConnection` (`ErrConnection`) | no answer, timed out, cancelled, `Bulk.Wait` deadline | `connection_error`, `timeout`, `aborted` |
-| `KindEmailValidation` (`ErrUnexpectedResponse`) | a 2xx answer that is not JSON | `unexpected_response` |
+| `KindEmailValidation` (`ErrUnexpectedResponse`) | a 2xx answer that is not a JSON object | `unexpected_response` |
 
 A response without the API's error envelope, or with an unknown error code, gets code `unexpected_response` and the message
 `Unexpected HTTP <status> from the API.` Wrong arguments (both or neither of `Emails` and `File`, an unknown
