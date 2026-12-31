@@ -343,7 +343,7 @@ type call struct {
 type answer struct {
 	status int
 	header http.Header
-	// requestID is the X-Request-Id header, "" when it quotes the key (headerRequestID)
+	// requestID is the X-Request-Id header, "" when it quotes the key or an address (headerRequestID)
 	requestID string
 	body      []byte
 	stream    io.ReadCloser
@@ -586,10 +586,16 @@ func (c *Client) sharesKey(text string) bool {
 	return false
 }
 
-// errCauseQuotedKey stands in for an error's cause whose text holds a run of the API key (a status line, socket
-// message or JSON name a broken or hostile proxy quoted the Authorization header into), so errors.Unwrap, %v and %+v
-// never show the key.
-var errCauseQuotedKey = errors.New("emailvalidation: the cause quoted the API key")
+// quotesRequest is true when text holds the key (sharesKey) or an address (an @, or the %40 a URL has for it): a proxy
+// in front of the API can answer with the request it saw, and an error's text ends in logs.
+func (c *Client) quotesRequest(text string) bool {
+	return strings.Contains(text, "@") || strings.Contains(text, "%40") || c.sharesKey(text)
+}
+
+// errCauseQuotedKey stands in for an error's cause whose text holds a run of the API key or an address (a status line,
+// socket message or JSON name a broken or hostile proxy quoted the Authorization header into), so errors.Unwrap, %v and
+// %+v never show the key.
+var errCauseQuotedKey = errors.New("emailvalidation: the cause quoted the API key or an address")
 
 // How many errors of a failure's chain a kept cause names, and how many bytes of each one's text.
 const (
@@ -613,7 +619,8 @@ func (c *Client) keyFreeCause(cause error) error {
 
 // describedCause is a new error naming each error of err's chain by its type and text (joined errors included, at
 // most causeDepth of them), or a stand-in matching errCauseQuotedKey when that description, or the text kept of it,
-// holds a run of the API key. errors.Is still matches context.Canceled and context.DeadlineExceeded when err did.
+// holds a run of the API key or an address. errors.Is still matches context.Canceled and context.DeadlineExceeded when
+// err did.
 func (c *Client) describedCause(err error) error {
 	if err == nil {
 		return nil
@@ -647,7 +654,7 @@ func (c *Client) describedCause(err error) error {
 		canceled: errors.Is(err, context.Canceled),
 		deadline: errors.Is(err, context.DeadlineExceeded),
 	}
-	if c.sharesKey(strings.Join(parts, "\n")) {
+	if c.quotesRequest(strings.Join(parts, "\n")) {
 		return kept.quotedKey()
 	}
 	for i, p := range parts {
@@ -666,7 +673,7 @@ func (c *Client) describedCause(err error) error {
 		text += " (" + strings.Join(parts[1:], "; ") + ")"
 	}
 	// The text kept is checked as well, as it stands.
-	if c.sharesKey(text) {
+	if c.quotesRequest(text) {
 		return kept.quotedKey()
 	}
 	kept.text = text
@@ -697,9 +704,9 @@ func (k *keptCause) Is(target error) bool {
 		(k.quoted && target == errCauseQuotedKey)
 }
 
-// headerRequestID is the X-Request-Id header, or "" when it quotes the key.
+// headerRequestID is the X-Request-Id header, or "" when it quotes the key or an address.
 func (c *Client) headerRequestID(header http.Header) string {
-	if id := header.Get("X-Request-Id"); !c.sharesKey(id) {
+	if id := header.Get("X-Request-Id"); !c.quotesRequest(id) {
 		return id
 	}
 	return ""
@@ -723,10 +730,10 @@ func (c *Client) errorFromResponse(status int, header http.Header, body []byte) 
 		if code, ok := envelope.Error.Code.(string); ok && isAPIErrorCode(code) {
 			e.Code = ErrorCode(code)
 			e.Message = code
-			if msg, ok := envelope.Error.Message.(string); ok && !c.sharesKey(msg) {
+			if msg, ok := envelope.Error.Message.(string); ok && !c.quotesRequest(msg) {
 				e.Message = msg
 			}
-			if rid, ok := envelope.Error.RequestID.(string); ok && !c.sharesKey(rid) {
+			if rid, ok := envelope.Error.RequestID.(string); ok && !c.quotesRequest(rid) {
 				e.RequestID = rid
 			}
 			return e
